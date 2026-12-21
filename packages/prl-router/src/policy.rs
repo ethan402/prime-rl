@@ -18,6 +18,8 @@ use hyper::header::HeaderValue;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHasher};
 
+use crate::subs::Subs;
+
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct Worker {
@@ -40,8 +42,8 @@ struct State {
     sessions: FxHashMap<Box<str>, Session>,
     /// Pinned sessions per worker: the load that placement balances.
     pinned: Vec<u32>,
-    /// Sessions whose id holds a `:`: when there are none, finishing a session needs no scan for sub-sessions.
-    nested: usize,
+    /// The pinned sessions' sub-sessions, by the session they extend: finishing a session scans nothing.
+    subs: Subs,
     cursor: usize,
     last_sweep: Instant,
 }
@@ -74,7 +76,7 @@ impl Pool {
             state: Mutex::new(State {
                 sessions: FxHashMap::default(),
                 pinned,
-                nested: 0,
+                subs: Subs::default(),
                 cursor: 0,
                 last_sweep: Instant::now(),
             }),
@@ -115,7 +117,7 @@ impl Pool {
                         .max_by_key(|&w| rendezvous(id, w))
                         .unwrap();
                     state.pinned[worker] += 1;
-                    state.nested += usize::from(id.contains(':'));
+                    state.subs.add(id);
                     state.sessions.insert(
                         id.into(),
                         Session {
@@ -144,23 +146,17 @@ impl Pool {
         let State {
             sessions,
             pinned,
-            nested,
+            subs,
             ..
         } = &mut *state;
         if let Some(entry) = sessions.remove(session) {
             pinned[entry.worker as usize] -= 1;
+            subs.remove(session);
         }
-        if *nested > 0 {
-            sessions.retain(|id, entry| {
-                let sub = id
-                    .strip_prefix(session)
-                    .is_some_and(|rest| rest.starts_with(':'));
-                if sub {
-                    pinned[entry.worker as usize] -= 1;
-                    *nested -= 1;
-                }
-                !sub
-            });
+        for sub in subs.take(session) {
+            if let Some(entry) = sessions.remove(&sub) {
+                pinned[entry.worker as usize] -= 1;
+            }
         }
     }
 
@@ -186,14 +182,14 @@ impl Pool {
         let State {
             sessions,
             pinned,
-            nested,
+            subs,
             ..
         } = state;
         sessions.retain(|id, entry| {
             let keep = entry.inflight > 0 || now.saturating_duration_since(entry.last) < self.ttl;
             if !keep {
                 pinned[entry.worker as usize] -= 1;
-                *nested -= usize::from(id.contains(':'));
+                subs.remove(id);
             }
             keep
         });
@@ -280,7 +276,45 @@ mod tests {
         assert_eq!(pool.pinned().iter().sum::<u32>(), 2);
         pool.finish("u");
         assert_eq!(pool.pinned().iter().sum::<u32>(), 1);
-        assert_eq!(pool.state.lock().nested, 0);
+        assert!(pool.state.lock().subs.is_empty());
+    }
+
+    #[test]
+    fn finishing_a_sub_session_finishes_its_own_sub_sessions_only() {
+        let pool = pool(2);
+        let pinned = || pool.pinned().iter().sum::<u32>();
+        for id in ["t", "t:a", "t:a:b", "t:c", "u", "u:a:b"] {
+            drop(pool.acquire(Some(id)));
+        }
+        pool.finish("t:a");
+        assert_eq!(pinned(), 4, "t:a and t:a:b");
+        pool.finish("t");
+        assert_eq!(pinned(), 2, "t and t:c");
+        pool.finish("u:a");
+        assert_eq!(pinned(), 1, "u:a:b, under a session that was never pinned");
+        pool.finish("u");
+        assert_eq!(pinned(), 0);
+        assert!(pool.state.lock().subs.is_empty());
+    }
+
+    #[test]
+    fn an_expired_sub_session_is_not_finished_again() {
+        let pool = Arc::new(Pool::new(
+            "worker",
+            &["http://w:1".into(), "http://v:1".into()],
+            1,
+            Duration::ZERO,
+        ));
+        let pinned = || pool.pinned().iter().sum::<u32>();
+        let _parent = pool.acquire(Some("t"));
+        let _busy = pool.acquire(Some("t:busy"));
+        drop(pool.acquire(Some("t:idle")));
+        let now = Instant::now() + Duration::from_millis(1);
+        pool.sweep(&mut pool.state.lock(), now);
+        assert_eq!(pinned(), 2, "t:idle expired");
+        pool.finish("t");
+        assert_eq!(pinned(), 0);
+        assert!(pool.state.lock().subs.is_empty());
     }
 
     #[test]
