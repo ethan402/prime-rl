@@ -13,6 +13,7 @@ from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation
 from prime_rl.orchestrator.utils import compute_pass_metrics, episode_env_name, episode_group_id, eval_work
 
 if TYPE_CHECKING:
+    from prime_rl.configs.components.orchestrator import OrchestratorSecurityConfig
     from prime_rl.env.heads import EpisodeHead, TraceHead
 
 Subset = Literal["all", "effective"]
@@ -292,6 +293,15 @@ class TraceMetrics(StatGroup):
         reasons = [trace.dropped for trace in self.traces if trace.dropped is not None]
         return {reason: reasons.count(reason) for reason in sorted(set(reasons))}
 
+    def security_event_counts(self) -> dict[str, int]:
+        totals: dict[str, int] = {}
+        for trace in self.traces:
+            events = getattr(trace, "security_events", None) or {}
+            for kind, count in events.items():
+                if count > 0:
+                    totals[kind] = totals.get(kind, 0) + count
+        return dict(sorted(totals.items()))
+
     def solve_rates(self) -> dict[str, float]:
         groups: dict = {}
         for record in self.records:
@@ -324,6 +334,14 @@ class TraceMetrics(StatGroup):
             out.rate(f"{prefix}/dropped", {"mean": sum(self.is_dropped.values)}, len(self.records))
             for reason, value in self.drop_reasons().items():
                 out.count(f"{prefix}/dropped/{reason}", float(value))
+            if security_counts := self.security_event_counts():
+                out.rate(
+                    f"{prefix}/security/has_event",
+                    {"mean": sum(float(bool(getattr(trace, "security_events", None))) for trace in self.traces)},
+                    len(self.records),
+                )
+                for kind, value in security_counts.items():
+                    out.count(f"{prefix}/security/{kind}", float(value))
             if include_solve_rates:
                 num_groups = len({episode_group_id(record.episode) for record in self.records})
                 out.rate(prefix, {key: value * num_groups for key, value in self.solve_rates().items()}, num_groups)
@@ -840,3 +858,46 @@ class EvalAccumulator:
             "avg_metrics": {k: s / c for k, (s, c) in metrics.items()},
             "avg_error": self.num_not_ok / self.num_episodes if self.num_episodes else 0.0,
         }
+
+
+def extract_security_event_counts(rollout_metrics: dict[str, float]) -> dict[str, int]:
+    """Aggregate per-kind containment security event counts from ``train/agg/all`` metrics."""
+    prefix = "train/agg/all/"
+    marker = "/security/"
+    totals: dict[str, int] = {}
+    for key, value in rollout_metrics.items():
+        if not key.startswith(prefix) or marker not in key:
+            continue
+        kind = key.split(marker, 1)[1]
+        if kind == "has_event/mean" or "/" in kind:
+            continue
+        count = int(value)
+        if count > 0:
+            totals[kind] = totals.get(kind, 0) + count
+    return dict(sorted(totals.items()))
+
+
+def check_security_events(
+    rollout_metrics: dict[str, float],
+    security: OrchestratorSecurityConfig,
+    *,
+    step: int,
+) -> dict[str, int]:
+    """Log containment security warnings and enforce the optional step circuit breaker."""
+    from prime_rl.utils.logger import get_logger
+
+    counts = extract_security_event_counts(rollout_metrics)
+    if not counts:
+        return counts
+    total = sum(counts.values())
+    summary = ", ".join(f"{kind}={count}" for kind, count in counts.items())
+    if security.warn_on_security_events:
+        get_logger().warning(f"Step {step}: containment security events observed ({summary})")
+    if security.max_security_events_per_step is not None and total > security.max_security_events_per_step:
+        message = (
+            f"Security circuit breaker tripped at step {step}: {total} containment events "
+            f"exceeded max_security_events_per_step={security.max_security_events_per_step} ({summary})"
+        )
+        get_logger().error(message)
+        raise RuntimeError(message)
+    return counts
