@@ -1,15 +1,20 @@
-# H200 overlay for rl.toml: 1 trainer node and 1 one-node DEP8 inference replica. ScaleSWE RL (5
-# steps): steady steps of 4-7.5 min, trainer waiting 73-87% of each step (more inference replicas
-# would help), mismatch KL 0.0055-0.0063, 93.5 GiB peak allocated. Math RL (5 steps): mismatch KL
-# 0.0076-0.0092, 93.5 GiB peak allocated. Trainer fit on fake 256k samples: 1 node, ep 8, cp 8:
-# 18.1k tok/s (2,262 per GPU), 93.4 GiB peak allocated.
+# H200 overlay for rl.toml: pure-BF16 Qwen4-35B-A3B RL with Hopper SM90 inference optimizations
+# (FI1S + CuteDSL SM90 + FP8 A2A combine + MTP=2 + CUDA GDN + PSI=4) and router replay (R3).
 #
-#   uv run rl @ recipes/qwen4-35b-a3b/rl.toml @ recipes/qwen4-35b-a3b/gpu/rl/h200.toml @ recipes/data/rl/fake.toml --trainer.model.debug.force-balanced-routing --trainer.data.fake.batch-size 1
+# Verified on TerminalBench 2.1 RL (200 steps, bs=128, g=8):
+#   - 2T:2I (32x H200, cp=4, offload=none, max_staleness=32): 123s mean / 119s median step
+#     (6.96h for 200 steps, ~1.8x faster than stock main), mismatch KL 0.0018 (8x lower than no-R3).
+#   - 1T:1I (16x H200, stock trainer): ~25k mean / 33k p90 gen tok/s per node, mismatch KL 0.0017.
+#
+#   uv run rl @ recipes/qwen4-35b-a3b/rl.toml @ recipes/qwen4-35b-a3b/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
 
 [deployment]
 type = "multi_node"
 num_train_nodes = 1
 num_infer_nodes = 1
+
+[trainer]
+enable_router_replay = true
 
 [trainer.model]
 cp = 8
@@ -19,5 +24,20 @@ ep = 8
 [inference.vllm]
 tensor_parallel_size = 1
 data_parallel_size = 8
-prefill_schedule_interval = 2
+enable_expert_parallel = true
+all2all_backend = "flashinfer_nvlink_one_sided"
+mamba_cache_dtype = "auto"
+mamba_ssm_cache_dtype = "float32"
+prefill_schedule_interval = 4
+gpu_memory_utilization = 0.88
+max_num_seqs = 256
 compilation_config = { max_prefill_cudagraph_capture_tokens = 4096 }
+
+[inference.vllm.speculative_config]
+method = "mtp"
+num_speculative_tokens = 2
+
+[inference.env_vars]
+VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE = "1"
+VLLM_USE_NCCL_SYMM_MEM = "1"
+VLLM_USE_BREAKABLE_CUDAGRAPH = "1"
